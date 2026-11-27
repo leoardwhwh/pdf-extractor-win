@@ -10,7 +10,6 @@
 import os
 import shutil
 import zipfile
-from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
 import extract
@@ -124,19 +123,7 @@ def run(input_path, out_dir=None, workers=None, pages=10, dpi=200,
         if progress:
             progress(1, 1, row)
     else:
-        with ProcessPoolExecutor(max_workers=workers) as ex:
-            futs = {ex.submit(extract.process_one, f, pages, dpi, shot_dir): f for f in pdfs}
-            done = 0
-            for fut in as_completed(futs):
-                f = futs[fut]
-                try:
-                    row = fut.result()
-                except Exception as exc:
-                    row = {"文件名": f.name, "质量": "处理失败", "备注": str(exc)[:300]}
-                rows.append(row)
-                done += 1
-                if progress:
-                    progress(done, total, row)
+        rows = extract.run_pool(pdfs, pages, dpi, shot_dir, workers, progress=progress)
 
     order = {f.name: i for i, f in enumerate(pdfs)}
     rows.sort(key=lambda r: order.get(r.get("文件名", ""), 99999))

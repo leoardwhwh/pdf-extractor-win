@@ -50,6 +50,7 @@ OCR_SWIFT = RES_DIR / "vision_ocr2.swift"
 IS_MAC = sys.platform == "darwin"
 OCR_MODE = os.getenv("PDFX_OCR", "auto")   # auto / vision / rapid
 OCR_ENGINE = ""                            # 运行期解析出的实际引擎
+OCR_WORKERS = int(os.getenv("PDFX_OCR_WORKERS", "1") or 1)
 
 # ---------------- 可调参数 ----------------
 CROP_TOP = 0.025      # 裁掉顶部 URL/时间戳水印（相对页面高度）
@@ -269,19 +270,33 @@ _RAPID = None
 
 
 def _rapid_engine():
-    """RapidOCR 实例常驻复用。每个 worker 进程各持一份模型（约 200MB），-w 8 要留 1.5G 内存。"""
+    """RapidOCR 实例常驻复用。每个 worker 进程各持一份模型（约 200MB），-w 8 要留 1.5G 内存。
+
+    默认 intra_op=-1 会让每个进程开满 CPU 核数的推理线程，多进程并发时互相踩踏；
+    固定小线程又拖慢单份延迟。这里按并发数分摊：每进程线程 ≈ 逻辑核数/并发数，
+    总线程数不超核数（可用 PDFX_OCR_THREADS 强制覆盖）。
+    """
     global _RAPID
     if _RAPID is None:
         from rapidocr_onnxruntime import RapidOCR
-        _RAPID = RapidOCR()
+        try:
+            threads = int(os.getenv("PDFX_OCR_THREADS", "0"))
+        except ValueError:
+            threads = 0
+        if threads <= 0:
+            threads = max(1, (os.cpu_count() or 4) // max(1, OCR_WORKERS))
+        _RAPID = RapidOCR(
+            intra_op_num_threads=threads,
+            det_intra_op_num_threads=threads, cls_intra_op_num_threads=threads,
+            rec_intra_op_num_threads=threads)
     return _RAPID
 
 
 def _img_wh(path):
-    # 用 fitz 读图尺寸，免得多引 PIL / OpenCV 一层依赖
-    with fitz.open(str(path)) as doc:
-        rect = doc[0].rect
-        return max(rect.width, 1.0), max(rect.height, 1.0)
+    # 必须取像素尺寸：fitz.open(png).rect 会按 PNG 的 DPI 元数据折算成点（200DPI 时缩小 2.78 倍），
+    # 而 RapidOCR 返回的是像素坐标，两者相除会让归一化坐标整体膨胀，裁图时飞出页面
+    pm = fitz.Pixmap(str(path))
+    return max(pm.width, 1), max(pm.height, 1)
 
 
 def _rapid_lines(res):
@@ -319,6 +334,29 @@ def run_ocr(imgs):
     if not imgs:
         return ""
     return _ocr_vision(imgs) if resolve_engine() == "vision" else _ocr_rapid(imgs)
+
+
+def run_pool(files, max_pages, dpi, shot_dir, workers, debug=False, progress=None):
+    """并发处理多份 PDF，返回 rows。每完成一份回调 progress(done, total, row)。"""
+    global OCR_WORKERS
+    workers = max(1, min(workers, len(files)))   # 进程数不超文件数，避免线程分摊过细
+    OCR_WORKERS = workers
+    os.environ["PDFX_OCR_WORKERS"] = str(workers)   # spawn 子进程重新 import 时读到
+    rows = []
+    with ProcessPoolExecutor(max_workers=workers) as ex:
+        futs = {ex.submit(process_one, f, max_pages, dpi, shot_dir, debug): f for f in files}
+        done = 0
+        for fut in as_completed(futs):
+            f = futs[fut]
+            try:
+                row = fut.result()
+            except Exception as exc:
+                row = {"文件名": f.name, "质量": "处理失败", "备注": str(exc)[:300]}
+            rows.append(row)
+            done += 1
+            if progress:
+                progress(done, len(files), row)
+    return rows
 
 
 # ==================== 字段抽取 ====================
@@ -574,11 +612,16 @@ def export_cell(pdf_path, pno, box, out_path, dpi=400):
         page = doc[pno - 1]
         R = page.rect
         x0, y0, x1, y1 = box
+        # 坐标兜底：OCR 偶尔给出越界 bbox，不夹取会裁出空图（0 字节 PNG）
+        x0, x1 = min(max(x0, 0.0), 1.0), min(max(x1, 0.0), 1.0)
+        y0, y1 = min(max(y0, 0.0), 1.0), min(max(y1, 0.0), 1.0)
         h = CROP_BOTTOM - CROP_TOP
         y0p, y1p = CROP_TOP + y0 * h, CROP_TOP + y1 * h
         pad = 0.010
         clip = fitz.Rect(R.x0 + max(x0 - pad, 0) * R.width, R.y0 + max(y0p - pad, 0) * R.height,
                          R.x0 + min(x1 + pad, 1) * R.width, R.y0 + min(y1p + pad, 1) * R.height)
+        if clip.width < 2 or clip.height < 2:
+            raise ValueError("电话单元格 bbox 无效: %s" % (box,))
         pix = page.get_pixmap(clip=clip, dpi=dpi, colorspace=fitz.csGRAY)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         pix.save(str(out_path))
@@ -636,7 +679,11 @@ def vl_read_phone(img_path):
             VL_MODE = "off"
             print("[!] 模型不可用(%s %s)，本轮降级为本地 OCR" % (exc.code, VL_MODEL),
                   file=sys.stderr, flush=True)
-        return "", "HTTP%s" % exc.code
+        try:
+            detail = exc.read().decode(errors="replace")[:120]
+        except Exception:
+            detail = ""
+        return "", "HTTP%s %s" % (exc.code, detail)
     except Exception as exc:
         return "", type(exc).__name__
 
@@ -668,6 +715,9 @@ def process_one(path, max_pages, dpi, shot_dir=None, debug=False):
                 export_cell(path, extra["tel_page"], extra["tel_box"], shot)
                 row["电话截图"] = str(Path(shot).name)
             except Exception:
+                # 失败时清掉可能残留的 0 字节文件，避免下游拿空图去请求模型
+                if shot.exists():
+                    shot.unlink(missing_ok=True)
                 shot = None
         if shot and not MOBILE_RE.fullmatch(row["联系电话"] or ""):
             num, src = vl_read_phone(str(shot))
@@ -1068,22 +1118,16 @@ def main():
         print("[*] 完成 ->", args.output)
         return
 
-    with ProcessPoolExecutor(max_workers=args.workers) as ex:
-        futs = {ex.submit(process_one, f, args.pages, args.dpi, shot_dir, args.debug): f for f in files}
-        for fut in as_completed(futs):
-            f = futs[fut]
-            try:
-                row = fut.result()
-            except Exception as exc:
-                row = {"文件名": f.name, "质量": "处理失败", "备注": str(exc)[:300]}
-            rows.append(row)
-            done += 1
-            if done % 5 == 0 or done == len(files):
-                el = time.time() - t0
-                eta = el / done * (len(files) - done)
-                print("[%d/%d] %.1fs 剩余约 %.0fs | %s | %s | %s"
-                      % (done, len(files), el, eta, row.get("姓名") or "-",
-                         row.get("身份证号") or "-", Path(row.get("文件名", "")).name), flush=True)
+    def _prog(done, total, row):
+        if done % 5 == 0 or done == total:
+            el = time.time() - t0
+            eta = el / done * (total - done)
+            print("[%d/%d] %.1fs 剩余约 %.0fs | %s | %s | %s"
+                  % (done, total, el, eta, row.get("姓名") or "-",
+                     row.get("身份证号") or "-", Path(row.get("文件名", "")).name), flush=True)
+
+    rows = run_pool(files, args.pages, args.dpi, shot_dir, args.workers,
+                    debug=args.debug, progress=_prog)
 
     order = {f.name: i for i, f in enumerate(files)}
     rows.sort(key=lambda r: order.get(r.get("文件名", ""), 99999))
