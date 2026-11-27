@@ -70,6 +70,8 @@ class App(tk.Tk):
         self.running = False
         self.result = None
         self.input_path = None
+        self.partial = {}      # 文件名 -> 完成度 0~1（页级进展合成）
+        self.total_files = 0
 
         self._build_ui()
         self._refresh_vl_label()
@@ -223,8 +225,12 @@ class App(tk.Tk):
 
         self.running = True
         self.result = None
-        self.bar.config(value=0, maximum=100)
-        self.status.config(text="处理中…")
+        self.partial = {}
+        self.total_files = 0
+        # 总数未知前先跑马灯，收到 total 事件后切回确定性进度
+        self.bar.config(mode="indeterminate", value=0)
+        self.bar.start(12)
+        self.status.config(text="准备中…")
         self.excel_btn.config(state="disabled")
         self.dir_btn.config(state="disabled")
         self.start_btn.config(state="disabled")
@@ -238,10 +244,34 @@ class App(tk.Tk):
             res = pipeline.run(
                 path, out_dir, workers, pages, dpi, vl="auto",
                 progress=lambda d, t, r: self.q.put(("progress", d, t, r)),
-                log=lambda s: self.q.put(("log", s)))
+                log=lambda s: self.q.put(("log", s)),
+                detail=lambda name, stage, d, t: self.q.put(("detail", name, stage, d, t)))
             self.q.put(("done", res))
         except Exception as exc:
             self.q.put(("error", "%s: %s" % (type(exc).__name__, exc)))
+
+    # 各阶段占整份文件的权重：渲染 8% + OCR 87% + 解析/精读 5%
+    _STAGE_W = {"render": (0.0, 0.08), "ocr": (0.08, 0.87), "parse": (0.95, 0.0)}
+    _STAGE_CN = {"render": "渲染页面", "ocr": "OCR 识别", "parse": "解析/模型精读"}
+
+    def _update_bar(self):
+        if self.total_files:
+            self.bar.config(value=sum(self.partial.values()))
+
+    def _handle_detail(self, name, stage, d, t):
+        if stage == "total":
+            self.total_files = t
+            self.bar.stop()
+            self.bar.config(mode="determinate", maximum=t, value=0)
+            return
+        base, span = self._STAGE_W.get(stage, (0.0, 0.0))
+        frac = base + span * (d / max(t, 1))
+        self.partial[name] = max(self.partial.get(name, 0.0), frac)
+        self._update_bar()
+        done = sum(1 for v in self.partial.values() if v >= 1.0)
+        self.status.config(text="已完成 %d/%d ｜ %s：%s %d/%d"
+                           % (done, self.total_files, name,
+                              self._STAGE_CN.get(stage, stage), d, t))
 
     def _poll(self):
         try:
@@ -249,9 +279,15 @@ class App(tk.Tk):
                 kind, *payload = self.q.get_nowait()
                 if kind == "log":
                     self._log(payload[0])
+                elif kind == "detail":
+                    self._handle_detail(*payload)
                 elif kind == "progress":
                     done, total, row = payload
-                    self.bar.config(maximum=total, value=done)
+                    self.total_files = total
+                    self.partial[row.get("文件名", "")] = 1.0
+                    self.bar.stop()
+                    self.bar.config(mode="determinate", maximum=total)
+                    self._update_bar()
                     self.status.config(text="已完成 %d / %d：%s（%s）"
                                        % (done, total, row.get("文件名", ""), row.get("质量", "")))
                     self._log("[%d/%d] %s | %s | %s"
@@ -263,6 +299,9 @@ class App(tk.Tk):
                     self.start_btn.config(state="normal")
                     self.excel_btn.config(state="normal")
                     self.dir_btn.config(state="normal")
+                    self.bar.stop()
+                    self.bar.config(mode="determinate", maximum=self.result["total"],
+                                    value=self.result["total"])
                     self.status.config(text="完成：共 %d 份，正常 %d，需人工复核 %d"
                                        % (self.result["total"], self.result["ok"], self.result["bad"]))
                     self._log("Excel -> %s" % self.result["excel"])
@@ -272,6 +311,8 @@ class App(tk.Tk):
                 elif kind == "error":
                     self.running = False
                     self.start_btn.config(state="normal")
+                    self.bar.stop()
+                    self.bar.config(mode="determinate", value=0)
                     self.status.config(text="处理失败")
                     self._log("[错误] %s" % payload[0])
                     messagebox.showerror(APP_TITLE, "处理失败：\n%s" % payload[0])

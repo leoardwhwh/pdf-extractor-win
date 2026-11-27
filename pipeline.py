@@ -89,10 +89,24 @@ def prepare_input(input_path, out_dir, log=print):
 
 
 # ==================== 流水线 ====================
-def run(input_path, out_dir=None, workers=None, pages=10, dpi=200,
-        vl="auto", progress=None, log=print):
-    """完整流水线。progress(done, total, row) 每完成一份回调一次。
+class _DirectQueue:
+    """单文件在进程内跑，不需要真队列：put 直接转成 detail 回调。"""
+    def __init__(self, fn):
+        self.fn = fn
 
+    def put(self, item):
+        try:
+            self.fn(*item)
+        except Exception:
+            pass
+
+
+def run(input_path, out_dir=None, workers=None, pages=10, dpi=200,
+        vl="auto", progress=None, log=print, detail=None):
+    """完整流水线。
+
+    progress(done, total, row)：每完成一份回调。
+    detail(name, stage, d, t)：页级进展（render/ocr/parse）；另发 ("", "total", n, n) 告知总数。
     返回 {"excel", "out_dir", "total", "ok", "bad"}。
     """
     p = Path(input_path).expanduser()
@@ -116,14 +130,18 @@ def run(input_path, out_dir=None, workers=None, pages=10, dpi=200,
 
     total = len(pdfs)
     log("共 %d 份 PDF，并发 %d，每份最多 %d 页，dpi=%d" % (total, workers, pages, dpi))
+    if detail:
+        detail("", "total", total, total)
     rows = []
     if total == 1:
-        row = extract.process_one(pdfs[0], pages, dpi, shot_dir)
+        pq = _DirectQueue(detail) if detail else None
+        row = extract.process_one(pdfs[0], pages, dpi, shot_dir, progress_q=pq)
         rows.append(row)
         if progress:
             progress(1, 1, row)
     else:
-        rows = extract.run_pool(pdfs, pages, dpi, shot_dir, workers, progress=progress)
+        rows = extract.run_pool(pdfs, pages, dpi, shot_dir, workers,
+                                progress=progress, detail=detail)
 
     order = {f.name: i for i, f in enumerate(pdfs)}
     rows.sort(key=lambda r: order.get(r.get("文件名", ""), 99999))

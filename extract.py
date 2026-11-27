@@ -22,11 +22,13 @@
 import argparse
 import multiprocessing
 import os
+import queue
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -198,7 +200,7 @@ def dedupe(seq):
 
 
 # ==================== 渲染 + OCR ====================
-def render_pages(pdf_path, out_dir, max_pages, dpi):
+def render_pages(pdf_path, out_dir, max_pages, dpi, cb=None):
     doc = fitz.open(pdf_path)
     try:
         n = min(len(doc), max_pages)
@@ -211,6 +213,8 @@ def render_pages(pdf_path, out_dir, max_pages, dpi):
             p = out_dir / ("p%03d.png" % (i + 1))
             pix.save(str(p))
             imgs.append(p)
+            if cb:
+                cb(i + 1, n)
         return imgs, len(doc)
     finally:
         doc.close()
@@ -310,11 +314,11 @@ def _rapid_lines(res):
     return [(it[0], it[1]) for it in res if len(it) >= 2 and it[1]]
 
 
-def _ocr_rapid(imgs):
+def _ocr_rapid(imgs, cb=None):
     """产出与 Vision 同构的文本：===== FILE <path> 然后 x\ty\tw\th\ttext（0-1 归一化）。"""
     eng = _rapid_engine()
     lines = []
-    for p in imgs:
+    for i, p in enumerate(imgs):
         w, h = _img_wh(p)
         res, _elapse = eng(str(p))
         lines.append("===== FILE %s" % p)
@@ -327,35 +331,77 @@ def _ocr_rapid(imgs):
             x0, y0 = min(xs), min(ys)
             lines.append("%.4f\t%.4f\t%.4f\t%.4f\t%s" % (
                 x0 / w, y0 / h, (max(xs) - x0) / w, (max(ys) - y0) / h, text))
+        if cb:
+            cb(i + 1, len(imgs))
     return "\n".join(lines)
 
 
-def run_ocr(imgs):
+def run_ocr(imgs, cb=None):
     if not imgs:
         return ""
-    return _ocr_vision(imgs) if resolve_engine() == "vision" else _ocr_rapid(imgs)
+    if resolve_engine() == "vision":
+        out = _ocr_vision(imgs)
+        if cb:
+            cb(len(imgs), len(imgs))   # Vision 单次子进程跑全部页，只能报完成
+        return out
+    return _ocr_rapid(imgs, cb)
 
 
-def run_pool(files, max_pages, dpi, shot_dir, workers, debug=False, progress=None):
-    """并发处理多份 PDF，返回 rows。每完成一份回调 progress(done, total, row)。"""
+def run_pool(files, max_pages, dpi, shot_dir, workers, debug=False, progress=None, detail=None):
+    """并发处理多份 PDF，返回 rows。
+
+    progress(done, total, row)：每完成一份回调。
+    detail(name, stage, d, t)：页级细粒度进展（render/ocr/parse），经跨进程队列转发。
+    """
     global OCR_WORKERS
     workers = max(1, min(workers, len(files)))   # 进程数不超文件数，避免线程分摊过细
     OCR_WORKERS = workers
     os.environ["PDFX_OCR_WORKERS"] = str(workers)   # spawn 子进程重新 import 时读到
-    rows = []
-    with ProcessPoolExecutor(max_workers=workers) as ex:
-        futs = {ex.submit(process_one, f, max_pages, dpi, shot_dir, debug): f for f in files}
-        done = 0
-        for fut in as_completed(futs):
-            f = futs[fut]
+
+    # 普通 mp.Queue 不能经 ProcessPoolExecutor 的参数 pickle 传递（只能进程继承），
+    # 用 Manager 代理队列；事件量小（每份约十条），代理开销可忽略
+    mgr = multiprocessing.Manager() if detail else None
+    pq = mgr.Queue() if detail else None
+    stop = threading.Event()
+
+    def _drain():
+        while not stop.is_set():
             try:
-                row = fut.result()
-            except Exception as exc:
-                row = {"文件名": f.name, "质量": "处理失败", "备注": str(exc)[:300]}
-            rows.append(row)
-            done += 1
-            if progress:
-                progress(done, len(files), row)
+                name, stage, d, t = pq.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            except Exception:
+                break
+            try:
+                detail(name, stage, d, t)
+            except Exception:
+                pass
+
+    th = None
+    if detail:
+        th = threading.Thread(target=_drain, daemon=True)
+        th.start()
+    rows = []
+    try:
+        with ProcessPoolExecutor(max_workers=workers) as ex:
+            futs = {ex.submit(process_one, f, max_pages, dpi, shot_dir, debug, pq): f for f in files}
+            done = 0
+            for fut in as_completed(futs):
+                f = futs[fut]
+                try:
+                    row = fut.result()
+                except Exception as exc:
+                    row = {"文件名": f.name, "质量": "处理失败", "备注": str(exc)[:300]}
+                rows.append(row)
+                done += 1
+                if progress:
+                    progress(done, len(files), row)
+    finally:
+        if th:
+            stop.set()
+            th.join(timeout=1)
+        if mgr:
+            mgr.shutdown()
     return rows
 
 
@@ -696,14 +742,25 @@ def vl_read_phone(img_path):
 
 
 # ==================== 单个文件处理 ====================
-def process_one(path, max_pages, dpi, shot_dir=None, debug=False):
+def process_one(path, max_pages, dpi, shot_dir=None, debug=False, progress_q=None):
     t0 = time.time()
+    name = Path(path).name
+
+    def _p(stage, d, t):
+        if progress_q is not None:
+            try:
+                progress_q.put((name, stage, d, t))
+            except Exception:
+                pass
+
     row = {k: "" for k in FIELDS}
-    row["文件名"] = Path(path).name
+    row["文件名"] = name
     tmpdir = Path(tempfile.mkdtemp(prefix="pdfx_"))
     try:
-        imgs, total_pages = render_pages(path, tmpdir, max_pages, dpi)
-        raw = run_ocr(imgs)
+        imgs, total_pages = render_pages(path, tmpdir, max_pages, dpi,
+                                         cb=lambda d, t: _p("render", d, t))
+        raw = run_ocr(imgs, cb=lambda d, t: _p("ocr", d, t))
+        _p("parse", 1, 1)
         pages = parse_ocr_output(raw)
         res, ev, extra = parse(pages, debug=debug)
         row.update(res)
