@@ -1,0 +1,46 @@
+name: Build Windows
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: "x64"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Import smoke test
+        run: python -c "import extract, pipeline; print('imports ok')"
+
+      - name: Build exe (PyInstaller onedir)
+        run: pyinstaller app.spec --noconfirm
+
+      - name: Make portable zip
+        run: Compress-Archive -Path dist/PdfExtractor -DestinationPath dist/PdfExtractor-portable.zip
+
+      - name: Build installer (Inno Setup, preinstalled on runner)
+        run: '& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss'
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: PdfExtractor-Setup
+          path: dist/PdfExtractor-Setup.exe
+
+      - name: Upload portable
+        uses: actions/upload-artifact@v4
+        with:
+          name: PdfExtractor-portable
+          path: dist/PdfExtractor-portable.zip
