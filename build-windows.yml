@@ -1,0 +1,81 @@
+name: Build Windows & Linux
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: "x64"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Import smoke test
+        run: python -c "import extract, pipeline; print('imports ok')"
+
+      - name: Build exe (PyInstaller onedir)
+        run: pyinstaller app.spec --noconfirm
+
+      - name: Make portable zip
+        run: Compress-Archive -Path dist/PdfExtractor -DestinationPath dist/PdfExtractor-portable.zip
+
+      - name: Build installer (Inno Setup, preinstalled on runner)
+        run: '& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss'
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: PdfExtractor-Setup
+          path: dist/PdfExtractor-Setup.exe
+
+      - name: Upload portable
+        uses: actions/upload-artifact@v4
+        with:
+          name: PdfExtractor-portable
+          path: dist/PdfExtractor-portable.zip
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # 在 manylinux2014（glibc 2.17）容器里打包，UOS/深度/麒麟/Ubuntu/CentOS 新老系统通吃
+      - name: Build portable in manylinux2014
+        run: |
+          docker run --rm -v "${{ github.workspace }}:/work" -w /work \
+            quay.io/pypa/manylinux2014_x86_64 bash -eu -c '
+            export PATH=/opt/python/cp312-cp312/bin:$PATH
+            python -m pip install --upgrade pip
+            python -m pip install -r requirements.txt pyinstaller
+            # 钉住仍发布 manylinux2014 wheel 的版本，保证老 glibc 可运行
+            python -m pip install onnxruntime==1.19.2 pymupdf==1.24.9 opencv-python==4.10.0.84
+            python -c "import tkinter" || {
+              sed -i "s|^mirrorlist=|#mirrorlist=|; s|^#baseurl=http://mirror.centos.org|baseurl=http://vault.centos.org|" /etc/yum.repos.d/CentOS-*.repo
+              yum install -y tk
+            }
+            pyinstaller app.spec --noconfirm
+          '
+
+      - name: Add launcher and tar
+        run: |
+          printf '#!/bin/sh\ncd "$(dirname "$0")"\nexec ./PdfExtractor "$@"\n' > dist/PdfExtractor/启动工具.sh
+          chmod +x dist/PdfExtractor/启动工具.sh dist/PdfExtractor/PdfExtractor
+          tar -czf dist/PdfExtractor-linux-portable.tar.gz -C dist PdfExtractor
+
+      - name: Upload linux portable
+        uses: actions/upload-artifact@v4
+        with:
+          name: PdfExtractor-linux-portable
+          path: dist/PdfExtractor-linux-portable.tar.gz
+          if-no-files-found: error
